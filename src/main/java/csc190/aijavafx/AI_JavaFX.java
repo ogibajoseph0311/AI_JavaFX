@@ -511,9 +511,8 @@ public class AI_JavaFX extends Application {
         System.out.println("  Press R in the window to repeat this session, or ESC to quit.");
         System.out.println();
 
-        double statsPercent = percent;
         statsLabel.setText(String.format("Border reached in %d of %d runs (%.1f%%)",
-                borderCount, completed, statsPercent));
+                borderCount, completed, percent));
     }
 
     private void togglePause() {

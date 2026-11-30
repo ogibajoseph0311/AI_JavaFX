@@ -104,11 +104,20 @@ A `Timeline` advances the walk every 170 ms on the first run and every 12 ms on
 later runs. The trail shifts from cyan to violet as it grows, and the head
 marker turns amber with a ring when a walk finishes.
 
+## Learning guide
+
+[`LEARNING_GUIDE.md`](LEARNING_GUIDE.md) is a guided tour of the main class. It
+explains each JavaFX structure used (scene graph, panes, shapes, labels,
+`Timeline`, `PauseTransition`, keyboard events), how those pieces interact, and
+which design principles the code applies. It also suggests exercises for
+extending the program.
+
 ## Project layout
 
 ```text
 AI_JavaFX/
 ├── pom.xml
 ├── README.md
+├── LEARNING_GUIDE.md
 └── src/main/java/csc190/aijavafx/AI_JavaFX.java
 ```
