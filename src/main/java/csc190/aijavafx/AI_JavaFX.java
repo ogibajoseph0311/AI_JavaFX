@@ -9,6 +9,7 @@ import java.util.Random;
 
 import javafx.animation.Animation;
 import javafx.animation.KeyFrame;
+import javafx.animation.PauseTransition;
 import javafx.animation.Timeline;
 import javafx.application.Application;
 import javafx.application.Platform;
@@ -42,11 +43,17 @@ import javafx.util.Duration;
 /**
  * AI_JavaFX
  *
- * <p>An animated self-avoiding random walk. The grid is specified in the
- * terminal before the window opens. The walk starts at the center intersection
- * of the grid, moves along the borders of the cells, never visits the same
- * intersection twice, and stops when it reaches the border of the window or
- * when it has no unvisited neighbor left to move to.</p>
+ * <p>An animated self-avoiding random walk. The grid size and the number of
+ * consecutive trials are specified in the terminal before the window opens.
+ * Each walk starts at the center intersection of the grid, moves along the
+ * borders of the cells, never visits the same intersection twice, and stops
+ * when it reaches the border of the window or when it has no unvisited
+ * neighbor left to move to.</p>
+ *
+ * <p>After the requested trials finish, the program prints the fraction of
+ * walks that reached the border (a success) along with a 95% confidence
+ * interval, which estimates the probability that a walk on this grid reaches
+ * the border before it traps itself.</p>
  */
 public class AI_JavaFX extends Application {
 
@@ -57,11 +64,28 @@ public class AI_JavaFX extends Application {
     private static final int MAX_GRID_SIZE = 100;
     private static final int DEFAULT_GRID_SIZE = 10;
 
-    /** Delay between two steps of the walk, in milliseconds. */
+    private static final int MIN_RUNS = 1;
+    private static final int MAX_RUNS = 100;
+    private static final int DEFAULT_RUNS = 1;
+
+    /** Delay between two steps of the first run, in milliseconds. */
     private static final int STEP_DELAY_MS = 170;
 
-    /** Short pause after the window opens, before the first step. */
+    /** Delay between steps for runs after the first, so trial batches stay quick. */
+    private static final int FAST_STEP_DELAY_MS = 12;
+
+    /** Short pause after the window opens, before the first run. */
     private static final int START_DELAY_MS = 450;
+
+    /** Pause between consecutive runs. */
+    private static final int BETWEEN_RUNS_MS = 180;
+
+    /** z-score for a 95% confidence interval. */
+    private static final double Z_95 = 1.959963984540054;
+
+    /** Shared terminal reader so consecutive prompts do not lose buffered lines. */
+    private static final BufferedReader TERMINAL =
+            new BufferedReader(new InputStreamReader(System.in));
 
     private final Random random = new Random();
 
@@ -71,6 +95,17 @@ public class AI_JavaFX extends Application {
     /** Pixels per cell. */
     private double cellSize;
 
+    /** Total number of runs requested for this session, and the current run number. */
+    private int totalRuns;
+    private int currentRun;
+
+    /** Statistics collected across all runs. */
+    private int borderCount;
+    private int deadEndCount;
+    private long totalSteps;
+    private int minSteps = Integer.MAX_VALUE;
+    private int maxSteps;
+
     /** visited[column][row] is true once the walk has used that intersection. */
     private boolean[][] visited;
 
@@ -79,30 +114,52 @@ public class AI_JavaFX extends Application {
     private int steps;
     private boolean finished;
     private boolean paused;
+    private boolean sessionDone;
+    private String finishReason = "";
 
     private Pane pathLayer;
     private Circle head;
     private Label progressLabel;
+    private Label trialLabel;
+    private Label statsLabel;
 
     private Timeline timeline;
+    private PauseTransition intermission;
 
     public static void main(String[] args) {
         printBanner();
 
-        int size = gridSizeFromArgs(args);
-        if (size > 0) {
+        Options options = optionsFromArgs(args);
+
+        int size;
+        if (options.gridSize() > 0) {
+            size = options.gridSize();
             System.out.println("Using grid size " + size + " from the command line.");
         } else {
             size = promptForGridSize();
         }
 
-        System.out.println("Building a " + size + " x " + size + " grid and starting the walk...");
-        launch(Integer.toString(size));
+        int runs;
+        if (options.runs() > 0) {
+            runs = options.runs();
+            System.out.println("Using " + runs + " run" + (runs == 1 ? "" : "s")
+                    + " from the command line.");
+        } else {
+            runs = promptForRunCount();
+        }
+
+        System.out.printf("%nRunning %d trial%s on a %d x %d grid...%n",
+                runs, runs == 1 ? "" : "s", size, size);
+        launch(Integer.toString(size), Integer.toString(runs));
     }
 
     @Override
     public void start(Stage stage) {
-        gridSize = Integer.parseInt(getParameters().getRaw().get(0));
+        List<String> parameters = getParameters().getRaw();
+        Integer parsedSize = parameters.isEmpty() ? null : parseGridSize(parameters.get(0));
+        gridSize = parsedSize != null ? parsedSize : DEFAULT_GRID_SIZE;
+        Integer parsedRuns = parameters.size() > 1 ? parseRunCount(parameters.get(1)) : null;
+        totalRuns = parsedRuns != null ? parsedRuns : DEFAULT_RUNS;
         cellSize = (double) GRID_PIXELS / gridSize;
 
         Pane canvas = new Pane();
@@ -128,29 +185,29 @@ public class AI_JavaFX extends Application {
         StackPane.setAlignment(hint, Pos.BOTTOM_RIGHT);
         StackPane.setMargin(hint, new Insets(14));
 
-        resetWalk();
+        intermission = new PauseTransition(Duration.millis(BETWEEN_RUNS_MS));
+        intermission.setOnFinished(event -> startNextTrial());
+
+        resetSession();
 
         Scene scene = new Scene(root, GRID_PIXELS, GRID_PIXELS, Color.web("#0b1220"));
         scene.setOnKeyPressed(event -> {
             if (event.getCode() == KeyCode.SPACE) {
                 togglePause();
             } else if (event.getCode() == KeyCode.R) {
-                restartWalk();
+                restartSession();
             } else if (event.getCode() == KeyCode.ESCAPE) {
                 Platform.exit();
             }
         });
 
-        stage.setTitle("AI_JavaFX - Self-Avoiding Random Walk (" + gridSize + " x " + gridSize + " grid)");
+        stage.setTitle("AI_JavaFX - Self-Avoiding Random Walk (" + gridSize + " x "
+                + gridSize + " grid, " + totalRuns + " run" + (totalRuns == 1 ? "" : "s") + ")");
         stage.setResizable(false);
         stage.setScene(scene);
-
-        timeline = new Timeline(new KeyFrame(Duration.millis(STEP_DELAY_MS), event -> takeStep()));
-        timeline.setCycleCount(Animation.INDEFINITE);
-        timeline.setDelay(Duration.millis(START_DELAY_MS));
-
         stage.show();
-        timeline.play();
+
+        startNextTrial();
     }
 
     // ------------------------------------------------------------------
@@ -161,8 +218,9 @@ public class AI_JavaFX extends Application {
         Pane layer = new Pane();
         layer.setMouseTransparent(true);
 
-        Color lineColor = Color.web("#1e293b");
-        double lineWidth = Math.max(0.35, Math.min(1.0, cellSize * 0.02));
+        // Bright enough to read clearly against the dark background.
+        Color lineColor = Color.web("#4b5f80");
+        double lineWidth = Math.max(0.75, Math.min(1.4, cellSize * 0.025));
 
         // Interior cell borders.
         for (int i = 1; i < gridSize; i++) {
@@ -180,10 +238,10 @@ public class AI_JavaFX extends Application {
         }
 
         // The window border: the walk stops when it reaches one of these edges.
-        Rectangle border = new Rectangle(0.75, 0.75, GRID_PIXELS - 1.5, GRID_PIXELS - 1.5);
+        Rectangle border = new Rectangle(0.85, 0.85, GRID_PIXELS - 1.7, GRID_PIXELS - 1.7);
         border.setFill(Color.TRANSPARENT);
-        border.setStroke(Color.web("#475569"));
-        border.setStrokeWidth(1.5);
+        border.setStroke(Color.web("#8aa0bd"));
+        border.setStrokeWidth(1.75);
         layer.getChildren().add(border);
 
         return layer;
@@ -199,11 +257,19 @@ public class AI_JavaFX extends Application {
         gridLabel.setFont(Font.font("System", 12));
         gridLabel.setTextFill(Color.web("#94a3b8"));
 
+        trialLabel = new Label("Trial 1 of " + totalRuns);
+        trialLabel.setFont(Font.font("System", FontWeight.BOLD, 12));
+        trialLabel.setTextFill(Color.web("#cbd5e1"));
+
         progressLabel = new Label(progressText());
         progressLabel.setFont(Font.font("System", 12));
         progressLabel.setTextFill(Color.web("#64748b"));
 
-        VBox hud = new VBox(2, title, gridLabel, progressLabel);
+        statsLabel = new Label();
+        statsLabel.setFont(Font.font("System", 12));
+        statsLabel.setTextFill(Color.web("#38bdf8"));
+
+        VBox hud = new VBox(2, title, gridLabel, trialLabel, progressLabel, statsLabel);
         hud.setPadding(new Insets(10, 14, 10, 14));
         hud.setBackground(new Background(new BackgroundFill(
                 Color.web("#0f172a", 0.88), new CornerRadii(10), Insets.EMPTY)));
@@ -215,7 +281,7 @@ public class AI_JavaFX extends Application {
     }
 
     private Label buildHint() {
-        Label hint = new Label("SPACE pause    R restart    ESC quit");
+        Label hint = new Label("SPACE pause    R repeat session    ESC quit");
         hint.setFont(Font.font("System", 11));
         hint.setTextFill(Color.web("#64748b"));
         hint.setPadding(new Insets(6, 10, 6, 10));
@@ -226,8 +292,51 @@ public class AI_JavaFX extends Application {
     }
 
     // ------------------------------------------------------------------
-    // Walk logic
+    // Session and walk logic
     // ------------------------------------------------------------------
+
+    /** Clears all trial statistics and prepares the interface for a fresh session. */
+    private void resetSession() {
+        borderCount = 0;
+        deadEndCount = 0;
+        totalSteps = 0;
+        minSteps = Integer.MAX_VALUE;
+        maxSteps = 0;
+        currentRun = 0;
+        sessionDone = false;
+        paused = false;
+        finished = false;
+        finishReason = "";
+
+        pathLayer.getChildren().clear();
+        trialLabel.setText("Trial 1 of " + totalRuns);
+        progressLabel.setTextFill(Color.web("#64748b"));
+        progressLabel.setText("Waiting to start...");
+        statsLabel.setText("");
+    }
+
+    /** Advances to the next trial, or prints the final summary when all are done. */
+    private void startNextTrial() {
+        intermission.stop();
+        currentRun++;
+
+        if (currentRun > totalRuns) {
+            finishSession();
+            return;
+        }
+
+        resetWalk();
+        trialLabel.setText("Trial " + currentRun + " of " + totalRuns);
+        updateStatsLabel();
+
+        int stepDelay = currentRun == 1 ? STEP_DELAY_MS : FAST_STEP_DELAY_MS;
+        int startDelay = currentRun == 1 ? START_DELAY_MS : 120;
+
+        timeline = new Timeline(new KeyFrame(Duration.millis(stepDelay), event -> takeStep()));
+        timeline.setCycleCount(Animation.INDEFINITE);
+        timeline.setDelay(Duration.millis(startDelay));
+        timeline.play();
+    }
 
     /** Puts the walk back at the center and clears everything drawn on the path layer. */
     private void resetWalk() {
@@ -237,6 +346,7 @@ public class AI_JavaFX extends Application {
         steps = 0;
         finished = false;
         paused = false;
+        finishReason = "";
         visited[column][row] = true;
 
         pathLayer.getChildren().clear();
@@ -264,7 +374,7 @@ public class AI_JavaFX extends Application {
         }
 
         if (isWindowBorder(column, row)) {
-            finishWalk("reached the window border");
+            finishWalk(true, "reached the window border");
             return;
         }
 
@@ -275,7 +385,7 @@ public class AI_JavaFX extends Application {
         addOption(options, column, row - 1);
 
         if (options.isEmpty()) {
-            finishWalk("dead end - no unvisited paths remain");
+            finishWalk(false, "dead end - no unvisited paths remain");
             return;
         }
 
@@ -296,7 +406,7 @@ public class AI_JavaFX extends Application {
         head.toFront();
 
         if (isWindowBorder(column, row)) {
-            finishWalk("reached the window border");
+            finishWalk(true, "reached the window border");
         } else {
             progressLabel.setText(progressText());
         }
@@ -322,12 +432,24 @@ public class AI_JavaFX extends Application {
         pathLayer.getChildren().add(segment);
     }
 
-    private void finishWalk(String reason) {
+    private void finishWalk(boolean reachedBorder, String reason) {
         if (finished) {
             return;
         }
         finished = true;
-        timeline.stop();
+        finishReason = reason;
+        if (timeline != null) {
+            timeline.stop();
+        }
+
+        if (reachedBorder) {
+            borderCount++;
+        } else {
+            deadEndCount++;
+        }
+        totalSteps += steps;
+        minSteps = Math.min(minSteps, steps);
+        maxSteps = Math.max(maxSteps, steps);
 
         head.setFill(Color.web("#fbbf24"));
         head.setStroke(Color.web("#fbbf24"));
@@ -343,31 +465,99 @@ public class AI_JavaFX extends Application {
 
         progressLabel.setTextFill(Color.web("#fbbf24"));
         progressLabel.setText("Finished at step " + steps + "  ·  " + reason);
+        updateStatsLabel();
 
-        System.out.printf("%nWalk finished after %d step%s: %s.%n",
-                steps, steps == 1 ? "" : "s", reason);
-        System.out.println("In the window: R = new walk, ESC = quit.");
+        System.out.printf("[Trial %d/%d] Walk finished after %d step%s: %s.%n",
+                currentRun, totalRuns, steps, steps == 1 ? "" : "s", reason);
+
+        if (currentRun < totalRuns) {
+            intermission.playFromStart();
+        } else {
+            finishSession();
+        }
+    }
+
+    /** Prints the aggregated results once every requested trial has finished. */
+    private void finishSession() {
+        sessionDone = true;
+        paused = false;
+        trialLabel.setText("All " + totalRuns + " trial" + (totalRuns == 1 ? "" : "s") + " complete");
+
+        int completed = borderCount + deadEndCount;
+        double rate = completed == 0 ? 0.0 : (double) borderCount / completed;
+        double percent = rate * 100.0;
+        double average = completed == 0 ? 0.0 : (double) totalSteps / completed;
+        int shortest = completed == 0 ? 0 : minSteps;
+        double[] interval = wilsonInterval(borderCount, completed, Z_95);
+
+        String line = "=".repeat(66);
+        System.out.println();
+        System.out.println(line);
+        System.out.printf("  TRIAL SUMMARY - %d x %d grid, %d run%s%n",
+                gridSize, gridSize, totalRuns, totalRuns == 1 ? "" : "s");
+        System.out.println(line);
+        System.out.printf("  Reached the window border : %d (%.1f%%)%n",
+                borderCount, completed == 0 ? 0.0 : 100.0 * borderCount / completed);
+        System.out.printf("  Trapped by its own trail  : %d (%.1f%%)%n",
+                deadEndCount, completed == 0 ? 0.0 : 100.0 * deadEndCount / completed);
+        System.out.println();
+        System.out.printf("  Estimated probability of reaching the border : %.1f%%%n", percent);
+        System.out.printf("  95%% confidence interval (Wilson)            : %.1f%% to %.1f%%%n",
+                interval[0] * 100.0, interval[1] * 100.0);
+        System.out.printf("  Average walk length                          : %.1f steps%n", average);
+        System.out.printf("  Shortest / longest walk                      : %d / %d steps%n",
+                shortest, maxSteps);
+        System.out.println(line);
+        System.out.println("  Press R in the window to repeat this session, or ESC to quit.");
+        System.out.println();
+
+        double statsPercent = percent;
+        statsLabel.setText(String.format("Border reached in %d of %d runs (%.1f%%)",
+                borderCount, completed, statsPercent));
     }
 
     private void togglePause() {
-        if (finished) {
+        if (sessionDone) {
             return;
         }
+
         paused = !paused;
         if (paused) {
-            timeline.pause();
-            progressLabel.setText("Paused at step " + steps + "  ·  press SPACE to continue");
+            if (timeline != null && timeline.getStatus() == Animation.Status.RUNNING) {
+                timeline.pause();
+            }
+            if (intermission.getStatus() == Animation.Status.RUNNING) {
+                intermission.pause();
+            }
+            progressLabel.setTextFill(Color.web("#cbd5e1"));
+            progressLabel.setText("Paused  ·  press SPACE to continue");
         } else {
-            timeline.play();
-            progressLabel.setText(progressText());
+            if (timeline != null && timeline.getStatus() == Animation.Status.PAUSED) {
+                timeline.play();
+            }
+            if (intermission.getStatus() == Animation.Status.PAUSED) {
+                intermission.play();
+            }
+            if (finished) {
+                progressLabel.setTextFill(Color.web("#fbbf24"));
+                progressLabel.setText("Finished at step " + steps + "  ·  " + finishReason);
+            } else {
+                progressLabel.setTextFill(Color.web("#64748b"));
+                progressLabel.setText(progressText());
+            }
         }
     }
 
-    private void restartWalk() {
-        timeline.stop();
-        resetWalk();
-        System.out.println("Starting a new walk on the " + gridSize + " x " + gridSize + " grid...");
-        timeline.playFromStart();
+    /** Repeats the whole session (same grid size and run count) from trial one. */
+    private void restartSession() {
+        if (timeline != null) {
+            timeline.stop();
+        }
+        intermission.stop();
+        resetSession();
+        System.out.printf("%nRestarting the session: %d run%s on the %d x %d grid.%n",
+                totalRuns, totalRuns == 1 ? "" : "s", gridSize, gridSize);
+        startNextTrial();
     }
 
     // ------------------------------------------------------------------
@@ -410,39 +600,98 @@ public class AI_JavaFX extends Application {
                 + (vertices == 1 ? " vertex" : " vertices") + " visited";
     }
 
+    private void updateStatsLabel() {
+        int completed = borderCount + deadEndCount;
+        if (completed == 0) {
+            statsLabel.setText("Borders reached: 0 of 0");
+        } else {
+            statsLabel.setText(String.format("Borders reached: %d of %d (%.1f%%)",
+                    borderCount, completed, 100.0 * borderCount / completed));
+        }
+    }
+
+    /** Wilson score interval, which behaves well for small sample sizes. */
+    private static double[] wilsonInterval(int successes, int trials, double z) {
+        if (trials == 0) {
+            return new double[] { 0.0, 1.0 };
+        }
+        double p = (double) successes / trials;
+        double denominator = 1.0 + z * z / trials;
+        double center = (p + z * z / (2.0 * trials)) / denominator;
+        double margin = z * Math.sqrt(p * (1.0 - p) / trials + z * z / (4.0 * trials * trials))
+                / denominator;
+        return new double[] {
+                Math.max(0.0, center - margin),
+                Math.min(1.0, center + margin)
+        };
+    }
+
     // ------------------------------------------------------------------
     // Terminal input
     // ------------------------------------------------------------------
 
     private static void printBanner() {
         System.out.println();
-        System.out.println("  +-----------------------------------------+");
-        System.out.println("  |  AI_JavaFX - Self-Avoiding Random Walk  |");
-        System.out.println("  +-----------------------------------------+");
-        System.out.println("  The walk follows the cell borders and stops at the");
+        System.out.println("  +------------------------------------------------+");
+        System.out.println("  |  AI_JavaFX - Self-Avoiding Random Walk Trials  |");
+        System.out.println("  +------------------------------------------------+");
+        System.out.println("  Each walk follows the cell borders and stops at the");
         System.out.println("  window border, or when it runs out of unvisited paths.");
+        System.out.println("  Consecutive trials estimate the chance of reaching");
+        System.out.println("  the border before the walk traps itself.");
         System.out.println();
     }
 
-    /** Returns a valid size passed on the command line, or 0 when there is none. */
-    private static int gridSizeFromArgs(String[] args) {
+    /** A validated size and run count passed on the command line (0 means absent). */
+    private record Options(int gridSize, int runs) {
+    }
+
+    private static Options optionsFromArgs(String[] args) {
+        int size = 0;
+        int runs = 0;
+        List<String> positional = new ArrayList<>();
+
         for (String arg : args) {
-            String value = arg.startsWith("--size=") ? arg.substring("--size=".length()) : arg;
-            if (value.startsWith("-")) {
-                continue;
+            if (arg.startsWith("--size=")) {
+                Integer parsed = parseGridSize(arg.substring("--size=".length()));
+                if (parsed != null) {
+                    size = parsed;
+                } else {
+                    System.out.println("Ignoring invalid grid size \"" + arg + "\".");
+                }
+            } else if (arg.startsWith("--runs=")) {
+                Integer parsed = parseRunCount(arg.substring("--runs=".length()));
+                if (parsed != null) {
+                    runs = parsed;
+                } else {
+                    System.out.println("Ignoring invalid run count \"" + arg + "\".");
+                }
+            } else if (!arg.startsWith("-")) {
+                positional.add(arg);
             }
-            Integer parsed = parseGridSize(value);
-            if (parsed != null) {
-                return parsed;
-            }
-            System.out.println("Ignoring invalid grid size \"" + arg + "\".");
         }
-        return 0;
+
+        if (size == 0 && !positional.isEmpty()) {
+            Integer parsed = parseGridSize(positional.get(0));
+            if (parsed != null) {
+                size = parsed;
+            } else {
+                System.out.println("Ignoring invalid grid size \"" + positional.get(0) + "\".");
+            }
+        }
+        if (runs == 0 && positional.size() > 1) {
+            Integer parsed = parseRunCount(positional.get(1));
+            if (parsed != null) {
+                runs = parsed;
+            } else {
+                System.out.println("Ignoring invalid run count \"" + positional.get(1) + "\".");
+            }
+        }
+
+        return new Options(size, runs);
     }
 
     private static int promptForGridSize() {
-        BufferedReader reader = new BufferedReader(new InputStreamReader(System.in));
-
         for (int attempt = 1; attempt <= 5; attempt++) {
             System.out.printf("Enter grid size (cells per side, %d-%d) [%d]: ",
                     MIN_GRID_SIZE, MAX_GRID_SIZE, DEFAULT_GRID_SIZE);
@@ -450,7 +699,7 @@ public class AI_JavaFX extends Application {
 
             String line;
             try {
-                line = reader.readLine();
+                line = TERMINAL.readLine();
             } catch (IOException exception) {
                 line = null;
             }
@@ -478,15 +727,63 @@ public class AI_JavaFX extends Application {
         return DEFAULT_GRID_SIZE;
     }
 
-    private static Integer parseGridSize(String value) {
-        try {
-            int size = Integer.parseInt(value.trim());
-            if (size >= MIN_GRID_SIZE && size <= MAX_GRID_SIZE) {
-                return size;
+    private static int promptForRunCount() {
+        for (int attempt = 1; attempt <= 5; attempt++) {
+            System.out.printf("Enter number of runs (%d-%d) [%d]: ",
+                    MIN_RUNS, MAX_RUNS, DEFAULT_RUNS);
+            System.out.flush();
+
+            String line;
+            try {
+                line = TERMINAL.readLine();
+            } catch (IOException exception) {
+                line = null;
             }
-        } catch (NumberFormatException ignored) {
-            // Fall through and return null.
+
+            if (line == null) {
+                System.out.printf("%nNo terminal input received; using %d run.%n", DEFAULT_RUNS);
+                return DEFAULT_RUNS;
+            }
+
+            line = line.trim();
+            if (line.isEmpty()) {
+                return DEFAULT_RUNS;
+            }
+
+            Integer parsed = parseRunCount(line);
+            if (parsed != null) {
+                return parsed;
+            }
+
+            System.out.printf("  \"%s\" is not a whole number from %d to %d. Try again.%n",
+                    line, MIN_RUNS, MAX_RUNS);
+        }
+
+        System.out.printf("Using the default of %d run.%n", DEFAULT_RUNS);
+        return DEFAULT_RUNS;
+    }
+
+    private static Integer parseGridSize(String value) {
+        Integer parsed = parseInteger(value);
+        if (parsed != null && parsed >= MIN_GRID_SIZE && parsed <= MAX_GRID_SIZE) {
+            return parsed;
         }
         return null;
+    }
+
+    private static Integer parseRunCount(String value) {
+        Integer parsed = parseInteger(value);
+        if (parsed != null && parsed >= MIN_RUNS && parsed <= MAX_RUNS) {
+            return parsed;
+        }
+        return null;
+    }
+
+    private static Integer parseInteger(String value) {
+        try {
+            return Integer.parseInt(value.trim());
+        } catch (NumberFormatException ignored) {
+            return null;
+        }
     }
 }
